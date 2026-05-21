@@ -37,8 +37,12 @@ def arg_after(args, option):
     return args[next_index]
 
 
-def should_filter(args):
+def should_filter_text(args):
     return args[:1] == ["req"] and "-noout" in args and "-text" in args
+
+
+def should_filter_subject(args):
+    return args[:1] == ["req"] and "-noout" in args and "-subject" in args
 
 
 def common_name(real_openssl, csr_path):
@@ -55,6 +59,17 @@ def common_name(real_openssl, csr_path):
     if not match:
         return None
     return match.group(1).strip()
+
+
+def dns_names(text):
+    return re.findall(r"DNS:([^,\\s]+)", text)
+
+
+def first_dns_name(text):
+    names = dns_names(text)
+    if not names:
+        return None
+    return names[0]
 
 
 def filter_duplicate_san(text, cn):
@@ -74,13 +89,53 @@ def filter_duplicate_san(text, cn):
     return "\\n".join(filtered_lines) + newline
 
 
+def synthesize_subject_from_san(real_openssl, args, csr_path):
+    subject_proc = subprocess.run(
+        [real_openssl, *args],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+    sys.stderr.write(subject_proc.stderr)
+    if subject_proc.returncode != 0:
+        sys.stdout.write(subject_proc.stdout)
+        return subject_proc.returncode
+    if common_name(real_openssl, csr_path):
+        sys.stdout.write(subject_proc.stdout)
+        return 0
+
+    text_proc = subprocess.run(
+        [real_openssl, "req", "-noout", "-text", "-in", csr_path],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+    if text_proc.returncode != 0:
+        sys.stderr.write(text_proc.stderr)
+        sys.stdout.write(subject_proc.stdout)
+        return 0
+    san_name = first_dns_name(text_proc.stdout)
+    if not san_name:
+        sys.stdout.write(subject_proc.stdout)
+        return 0
+
+    newline = "\\n" if subject_proc.stdout.endswith("\\n") or not subject_proc.stdout else ""
+    sys.stdout.write(f"subject=CN = {{san_name}}{{newline}}")
+    return 0
+
+
 def main():
     real_openssl = os.environ.get("ACME_PROXY_REAL_OPENSSL", "openssl")
     args = sys.argv[1:]
     csr_path = os.environ.get("ACME_PROXY_SIGNCSR_PATH")
     input_path = arg_after(args, "-in")
 
-    if should_filter(args) and input_path and (not csr_path or input_path == csr_path):
+    if should_filter_subject(args) and input_path and (not csr_path or input_path == csr_path):
+        return synthesize_subject_from_san(real_openssl, args, input_path)
+
+    if should_filter_text(args) and input_path and (not csr_path or input_path == csr_path):
         proc = subprocess.run(
             [real_openssl, *args],
             stdout=subprocess.PIPE,
@@ -92,7 +147,7 @@ def main():
         if proc.returncode != 0:
             sys.stdout.write(proc.stdout)
             return proc.returncode
-        cn = common_name(real_openssl, input_path)
+        cn = common_name(real_openssl, input_path) or first_dns_name(proc.stdout)
         if cn:
             sys.stdout.write(filter_duplicate_san(proc.stdout, cn))
         else:
